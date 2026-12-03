@@ -1,0 +1,141 @@
+name: Release
+
+# Builds Sea Client from the private source repository and publishes it here.
+# It runs in this public repository because GitHub doesn't count Actions
+# minutes for public repositories; the source stays private and only these
+# build logs are public. Nothing from the build is uploaded except the
+# release files.
+#
+# Start it by pushing a tag to this repository that names a tag in the
+# source repository (git tag v0.0.2 && git push origin v0.0.2), or from the
+# Actions tab with "Run workflow".
+#
+# Needs the SOURCE_TOKEN secret: a fine-grained token with "Contents:
+# read-only" on 35d4/sea-client only.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Source tag to release, such as v0.0.2
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows release
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    defaults:
+      run:
+        working-directory: src/launcher
+        shell: pwsh
+    steps:
+      - name: Check the source token is set
+        working-directory: .
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: if (-not $env:SOURCE_TOKEN) { throw "The SOURCE_TOKEN secret isn't set." }
+
+      - uses: actions/checkout@v5
+        with:
+          repository: 35d4/sea-client
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          # Keeps the token out of the checkout once it's done.
+          persist-credentials: false
+
+      # A tag that doesn't match the built version would publish a Setup
+      # that offers itself as an update forever.
+      - name: Check the tag matches the version
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG doesn't match version $version in launcher/Cargo.toml." }
+          "VERSION=$version" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          # Public logs and caches: don't keep Gradle's cache between runs.
+          cache-disabled: true
+
+      - name: Build the Sea mod
+        working-directory: src/mod
+        shell: bash
+        run: ./gradlew :fabric-modern:build --console=plain
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install interface dependencies
+        run: npm ci --prefix ui
+
+      - name: Build interface
+        run: npm --prefix ui run build
+
+      - name: Build the launcher
+        env:
+          SEA_REQUIRE_MOD: "1"
+        run: npx --prefix ui tauri build --ci --no-bundle
+
+      - name: Build Sea Client Setup
+        env:
+          SEA_REQUIRE_PAYLOAD: "1"
+        run: |
+          $exe = @("target\release\Sea Client.exe", "target\release\sea-client.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $env:SEA_PAYLOAD = (Resolve-Path $exe).Path
+          cargo build --release --locked -p sea-installer
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\sea-installer.exe out\Sea-Client-Setup.exe
+
+      - name: Test Sea Client Setup
+        run: ./installer/ci-test.ps1 -Setup "out\Sea-Client-Setup.exe"
+
+      # Notes are the newest section of CHANGELOG.md, without its heading.
+      - name: Write latest.json
+        run: |
+          $setup = Get-Item out\Sea-Client-Setup.exe
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          $lines = Get-Content ..\CHANGELOG.md
+          $start = ($lines | Select-String -Pattern '^## ' | Select-Object -First 1).LineNumber
+          $end = ($lines | Select-String -Pattern '^## ' | Select-Object -Skip 1 -First 1).LineNumber
+          $notes = ($lines[$start..($end - 2)] -join "`n").Trim()
+          $notes | Out-File -Encoding utf8NoBOM out\notes.md
+          $feed = [ordered]@{
+            version = $env:VERSION
+            date = (Get-Date -AsUTC -Format "yyyy-MM-dd")
+            notes = $notes
+            assets = @{
+              "windows-x86_64" = [ordered]@{
+                url = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/Sea-Client-Setup.exe"
+                sha256 = $hash
+                size = $setup.Length
+              }
+            }
+          }
+          $feed | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8NoBOM out\latest.json
+          Get-Content out\latest.json
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:TAG out\Sea-Client-Setup.exe out\latest.json `
+            --repo ${{ github.repository }} --title "Sea Client $env:VERSION" --notes-file out\notes.md
